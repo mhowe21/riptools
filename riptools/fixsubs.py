@@ -362,6 +362,14 @@ def target_of(path):
     return path
 
 
+def is_empty_srt(path):
+    """True if the file has no cue with any text (0 bytes, only whitespace, or timings with blank text)."""
+    if not path.is_file():
+        return False
+    cues, _ = read_srt(path)
+    return not any(c.text.strip() for c in cues)
+
+
 def fix_file(path, args):
     original = original_of(path)
     if original.exists():
@@ -500,6 +508,8 @@ def main(argv=None, prog=None):
     ap.add_argument("--dry-run", action="store_true", help="write only the log")
     ap.add_argument("--no-music", action="store_true",
                     help="skip the automatic music-note repair (J/f/JS -> ♪); the AI still knows about notes")
+    ap.add_argument("--delete-empty", action="store_true",
+                    help="delete .srt files that have no subtitle text (with --dry-run, only list them)")
     args = ap.parse_args(argv)
 
     if args.local:
@@ -532,8 +542,16 @@ def main(argv=None, prog=None):
             print(f"warning: {p} not found", file=sys.stderr)
     files = list(dict.fromkeys(files))
 
-    total = 0
+    total = deleted = 0
     for i, f in enumerate(files, 1):
+        if args.delete_empty and is_empty_srt(f):
+            if args.dry_run:
+                print(f"[{i}/{len(files)}] {f.name}: empty, would delete")
+            else:
+                f.unlink()
+                print(f"[{i}/{len(files)}] {f.name}: empty, deleted")
+            deleted += 1
+            continue
         if has_original(f) and not args.force and not args.dry_run:
             print(f"[{i}/{len(files)}] {f.name}: already fixed, skipping (use --force)")
             continue
@@ -548,6 +566,8 @@ def main(argv=None, prog=None):
             total += len(res.applied)
     if len(files) > 1:
         print(f"\nDone: {total} fixes across {len(files)} file(s).")
+    if deleted:
+        print(f"{'Would delete' if args.dry_run else 'Deleted'} {deleted} empty file(s).")
 
 
 if __name__ == "__main__":

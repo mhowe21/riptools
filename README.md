@@ -205,6 +205,7 @@ The log (`fixsubs/Movie.fixes.txt`) looks like this:
 | *(none)* | Fix using Claude Sonnet through Claude Code. This is the normal way to run it. |
 | `--force` | Re-fix a file that was already done. It starts again from `fixsubs/Movie.original.srt`, not from the already-fixed file. |
 | `--dry-run` | Only writes `fixsubs/Movie.fixes.txt` so you can preview the changes. No files are renamed or changed. |
+| `--delete-empty` | Deletes `.srt` files with no subtitle text in them (0 bytes, only blank lines, or timings with no text) instead of fixing them. With `--dry-run` it only lists them. |
 | `--no-music` | Skips the automatic music-note repair (see "Music notes" below). The AI still knows about notes. Use it only if the repair ever gets something wrong. |
 | `--model opus` | Uses Claude Opus: more careful, but it uses more of your usage limit. |
 | `--model haiku` | Uses Claude Haiku: faster and lighter on your usage limit, but less accurate. |
@@ -221,6 +222,7 @@ fixsubs --dry-run "Movie.srt"              # preview only
 fixsubs --force "Movie.srt"                # redo it
 fixsubs --model opus "Movie Spanish.srt"   # extra care for a messy track
 fixsubs --local "/path/to/folder"          # offline / save Claude usage
+fixsubs --delete-empty "/path/to/folder"   # also remove empty .srt files
 ```
 
 ---
