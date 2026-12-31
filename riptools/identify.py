@@ -14,6 +14,7 @@ Files written next to the rips:
 
 import argparse
 import concurrent.futures as cf
+import difflib
 import html
 import json
 import re
@@ -67,6 +68,25 @@ Reply with ONLY a JSON object, no markdown:
 
 
 # ---------- small helpers ----------
+
+def save_terminal():
+    """Remember the terminal's settings so prompts work even if a child process changed them."""
+    try:
+        import termios
+        return termios.tcgetattr(sys.stdin.fileno()) if sys.stdin.isatty() else None
+    except (ImportError, OSError, ValueError):   # Windows, or stdin is not a terminal
+        return None
+
+
+def restore_terminal(saved):
+    if saved is None:
+        return
+    try:
+        import termios
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved)
+    except (ImportError, OSError, ValueError):
+        pass
+
 
 def http_json(url):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -310,6 +330,42 @@ def episode_index(eps):
     return {(e["season"], e["number"]): e for e in eps}
 
 
+ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6"}
+
+
+def norm_title(s):
+    """Comparable form of an episode title: case, punctuation, '&', 'Pt.'/'Part II' don't matter."""
+    s = (s or "").lower().replace("&", " and ")
+    s = re.sub(r"[^\w\s]", " ", s)
+    words = []
+    for w in s.split():
+        if w in ("pt", "part"):
+            w = "part"
+        elif words and words[-1] == "part" and w in ROMAN:
+            w = ROMAN[w]
+        words.append(w)
+    return "".join(words)
+
+
+def match_title(seen, eps):
+    """The episode whose title matches the title read on screen, or None if not exactly one."""
+    if not seen:
+        return None
+    n = norm_title(seen)
+    if not n:
+        return None
+    exact = [e for e in eps if norm_title(e["name"]) == n]
+    if len(exact) == 1:
+        return exact[0]
+    if exact:
+        return None   # same title in several seasons: let the model's number decide
+    scored = sorted(((difflib.SequenceMatcher(None, n, norm_title(e["name"])).ratio(), i)
+                     for i, e in enumerate(eps)), reverse=True)
+    if scored and scored[0][0] >= 0.9 and (len(scored) == 1 or scored[1][0] < scored[0][0] - 0.05):
+        return eps[scored[0][1]]
+    return None
+
+
 def build_proposals(titles, eps):
     idx = episode_index(eps)
     for t in titles:
@@ -322,8 +378,18 @@ def build_proposals(titles, eps):
             t["action"] = "skip"
             continue
         key = (a["season"], a["episode"])
-        if a["season"] is None or a["episode"] is None:
-            seen = a.get("title_seen")
+        seen = a.get("title_seen")
+        by_title = match_title(seen, eps)
+        if by_title:
+            # A title read off the screen beats the model's episode number, which it can get wrong
+            # in a long list even when it read the title correctly.
+            tkey = (by_title["season"], by_title["number"])
+            t["action"], t["pick"], t["conf"] = "rename", tkey, "high"
+            if tkey != key:
+                said = f"S{key[0]:02d}E{key[1]:02d}" if None not in key else "no episode"
+                t["flag"] = (f"title card \"{seen}\" matches S{tkey[0]:02d}E{tkey[1]:02d} "
+                             f"(model said {said})")
+        elif a["season"] is None or a["episode"] is None:
             t["action"] = "skip"
             t["flag"] = (f"saw \"{seen}\", which is not in this list (wrong show or --season?)" if seen
                          else f"not an episode? {a.get('evidence', '')}".strip())
@@ -331,7 +397,11 @@ def build_proposals(titles, eps):
             t["action"], t["flag"] = "skip", f"S{key[0]:02d}E{key[1]:02d} is not in TVMaze's list"
         else:
             t["action"], t["pick"] = "rename", key
-            t["conf"] = a["confidence"]
+            conf = a["confidence"]
+            if seen and conf == "high":
+                conf = "medium"   # it read a title that doesn't match the episode it picked
+                t["flag"] = f"read \"{seen}\" but that doesn't match {idx[key]['name']!r}"
+            t["conf"] = conf
     claims = {}
     for t in titles:
         if t["action"] == "rename":
@@ -502,6 +572,7 @@ def main(argv=None, prog=None):
     ap.add_argument("--undo", action="store_true", help="reverse the renames logged in riptools/renames.tsv")
     args = ap.parse_args(argv)
 
+    term = save_terminal()
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
         sys.exit(f"error: {folder} is not a folder")
@@ -591,6 +662,7 @@ def main(argv=None, prog=None):
                 pool.shutdown(cancel_futures=True)
                 sys.exit("\ninterrupted (finished titles are cached)")
 
+    restore_terminal(term)
     build_proposals(titles, eps)
     print_table(titles, show, eps)
 

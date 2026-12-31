@@ -46,10 +46,14 @@ def _check_result(envelope):
 
 
 def ask_claude(system, content, model, timeout=TIMEOUT):
-    """Run one prompt through `claude -p` and return the reply text."""
+    """Run one prompt through `claude -p` and return the reply text.
+
+    `claude` runs in its own session (no controlling terminal): otherwise it can open the
+    terminal directly and leave it in raw mode, which breaks later prompts (Enter stops working)."""
     if isinstance(content, str):
         proc = subprocess.run(_base_cmd(system, model) + ["--output-format", "json"],
-                              input=content, capture_output=True, text=True, timeout=timeout)
+                              input=content, capture_output=True, text=True, timeout=timeout,
+                              start_new_session=True)
         blob = (proc.stdout or "") + (proc.stderr or "")
         _check_limit(proc, blob)
         try:
@@ -70,7 +74,7 @@ def ask_claude(system, content, model, timeout=TIMEOUT):
     cmd = _base_cmd(system, model) + ["--input-format", "stream-json",
                                       "--output-format", "stream-json", "--verbose"]
     proc = subprocess.run(cmd, input=json.dumps(msg) + "\n", capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, start_new_session=True)
     blob = (proc.stdout or "") + (proc.stderr or "")
     _check_limit(proc, blob)
     for line in reversed((proc.stdout or "").splitlines()):
