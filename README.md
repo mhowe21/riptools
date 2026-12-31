@@ -1,8 +1,13 @@
-# fixsubs
+# riptools
 
-Fixes OCR mistakes in `.srt` subtitle files using AI. Use it after Subtitle Edit has OCR'd image subtitles (PGS/VobSub). It repairs the typical OCR errors (`1`/`l`/`|` instead of `I`, `rn` instead of `m`, missing apostrophes, lost accents, mangled `¿ ¡`, music notes misread as `J`/`f`/`JS`, and so on) and leaves the dialogue itself alone.
+Command-line tools for archiving disc rips (MakeMKV → Jellyfin):
 
-It uses **Claude through Claude Code**, so it runs on your **Claude Pro subscription**. No API key is needed. As a backup, it can use a **local model through LM Studio**.
+| Command | What it does |
+|---|---|
+| `riptools identify` | Works out which TV episode each title on a disc is, shows the proposed names, and renames the files after you confirm. |
+| `riptools fixsubs` | Fixes OCR mistakes in `.srt` subtitles made by Subtitle Edit. Also available as plain `fixsubs`. |
+
+Both use **Claude through Claude Code**, so they run on your **Claude Pro subscription**. No API key or other account is needed. As a backup, both can use a **local model through LM Studio** (`--local`; `identify` needs a vision model).
 
 ---
 
@@ -10,17 +15,108 @@ It uses **Claude through Claude Code**, so it runs on your **Claude Pro subscrip
 
 | What | Location |
 |---|---|
-| The script | `~/Documents/CodeProjects/fixsubs/fixsubs.py` |
-| The `fixsubs` command | `~/.local/bin/fixsubs`, a symlink to the script above |
-| This README | `~/Documents/CodeProjects/fixsubs/README.md` |
+| The project | `~/Documents/CodeProjects/riptools/` (GitHub: `mhowe21/riptools`) |
+| The code | `riptools/` inside it: `cli.py` (subcommands), `identify.py`, `fixsubs.py`, `claude.py` (shared Claude / LM Studio calls) |
+| The `riptools` command | `~/.local/bin/riptools`, a symlink to `bin/riptools` |
+| The `fixsubs` command | `~/.local/bin/fixsubs`, a symlink to `bin/fixsubs` (same as `riptools fixsubs`) |
 | Claude Code (required) | `/opt/homebrew/bin/claude`, which must be logged in to your Pro account |
+| ffmpeg / ffprobe (required for `identify`) | `/opt/homebrew/bin/` |
 | LM Studio CLI (optional) | `~/.lmstudio/bin/lms` |
 
-`~/.local/bin` is on your PATH, so you can type `fixsubs` from any folder in Terminal.
-
-The script is plain Python 3 and uses only the standard library, so there's nothing to install. It has no `.py` extension, but you can open it in any text editor. In Finder the folder is hidden: press **Cmd+Shift+G**, type `~/.local/bin`, and press Return.
+`~/.local/bin` is on your PATH, so both commands work from any folder. Everything is plain Python 3 with only the standard library, so there's nothing to install.
 
 ---
+
+# riptools identify
+
+TV discs rarely say which episode is which: MakeMKV gives you `..._t01.mkv`, `..._t02.mkv` and so on. `identify` looks at the opening minutes of each title (where most shows put the episode title card and credits), matches them against the show's episode list, and proposes names like:
+
+```
+Batman - The Animated Series (1992) - S01E02 - On Leather Wings.mkv
+```
+
+## Quick start
+
+```bash
+riptools identify "/Volumes/SSK SSD/RAW MKV/BATMAN™- The Complete Animated Series Disc 1"
+```
+
+1. It guesses the show from the folder name ("BATMAN™- The Complete Animated Series Disc 1" → "Batman The Animated Series"), searches TVMaze, and asks you to pick from the top matches. Use `--show "Name"` if the folder name is unhelpful.
+2. It finds duplicates and extras, then asks Claude about each remaining title (3 at a time). A 14-title disc takes about a minute.
+3. It shows a table and waits:
+
+```
+ x t01  -> extras/  (same video as t02 (other audio: commentary/alt mix?))
+   t02  Batman - The Animated Series (1992) - S01E02 - On Leather Wings.mkv
+        [high] The title card reads 'On Leather Wings' ...
+ ~ t05  ...                       '~' = medium confidence, '?' = low or a conflict
+```
+
+At the prompt:
+
+| Type | Effect |
+|---|---|
+| Enter | Rename everything as shown |
+| `t05=S01E06` or `t05=1x06` | Use that episode for t05 |
+| `t05=x` | Move t05 to `extras/` |
+| `t05=-` | Leave t05 as it is |
+| `q` | Quit without renaming (the answers stay cached) |
+
+Several changes can go on one line, separated by commas.
+
+## How it decides
+
+- **Episode list:** from [TVMaze](https://www.tvmaze.com) (free, no account). The `SxxEyy` numbers follow TVMaze's order. If Jellyfin numbers a show differently, change the show's episode order in Jellyfin or use an override.
+- **Frames:** ffmpeg takes one frame every 4 seconds from the first 4 minutes and tiles them into 2 contact sheets. Claude reads the title card if there is one; otherwise it goes by credits, characters and plot against TVMaze's summaries. If a `.srt` with the same name sits next to the video, its first lines are sent too, which helps shows without title cards.
+- **Confidence:** *high* = it read a matching title; *medium* = credits or plot point to one episode; *low* = a guess. Two titles that claim the same episode are both marked low.
+- **Duplicates:** titles with the same length and identical video frames (MakeMKV often rips an episode twice, the second time with commentary or another audio mix). The copy with more audio languages is kept as the episode; the other goes to `extras/`.
+- **Extras:** titles shorter than 40% of the typical length go to `extras/`. Unusually long titles are marked as a possible "play all".
+- **Wrong show:** if the frames don't match anything in the list, the title is left as is with a note such as `saw "On Leather Wings", which is not in this list (wrong show or --season?)`.
+
+## What it writes
+
+Next to the videos:
+
+| File | What it is |
+|---|---|
+| `extras/` | Duplicates and extras, with their original names |
+| `riptools/identify.json` | Cached answers. Rerunning shows the table again without asking Claude. |
+| `riptools/renames.tsv` | Every rename, used by `--undo` |
+
+Files are renamed in place, never overwritten (it refuses if a name is taken), and the macOS `._` file of each video moves with it. Files already named `... - SxxEyy - ...` are skipped on later runs.
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `--show "Name"` | Show to search for, instead of guessing from the folder name |
+| `--show-id N` | TVMaze show id (the number in its TVMaze URL), skips the search |
+| `--season N` | Only consider that season. Recommended for long-running shows: over 120 episodes, summaries are left out of the prompt. |
+| `--dry-run` | Show the table, rename nothing |
+| `--yes` | No questions: take the top show match, and rename only if every title is high confidence |
+| `--undo` | Reverse the renames in `riptools/renames.tsv` |
+| `--redo` | Ignore cached answers and ask again |
+| `--all` | Also include files that already look renamed |
+| `--window N` | Seconds of the opening to look at (default 240). Raise it for shows with long cold opens. |
+| `--model` | `sonnet` (default), `opus`, `haiku`; with `--local`, a model id |
+| `--local` / `--local-url` | Use LM Studio instead of Claude (needs a vision model) |
+| `--jobs N` | Titles processed in parallel (default 3) |
+
+## Undoing
+
+```bash
+riptools identify --undo "/path/to/disc folder"
+```
+
+Puts every file back under its original name, removes `extras/` if it's empty, and keeps the log as `riptools/renames.undone-<date>.tsv`.
+
+---
+
+# riptools fixsubs
+
+Fixes OCR mistakes in `.srt` subtitle files. Use it after Subtitle Edit has OCR'd image subtitles (PGS/VobSub). It repairs the typical OCR errors (`1`/`l`/`|` instead of `I`, `rn` instead of `m`, missing apostrophes, lost accents, mangled `¿ ¡`, music notes misread as `J`/`f`/`JS`, and so on) and leaves the dialogue itself alone.
+
+`fixsubs` and `riptools fixsubs` are the same command with the same options; the examples below use the short form.
 
 ## Quick start
 
@@ -176,7 +272,7 @@ mv "fixsubs/Movie.original.srt" "Movie.srt"
 
 ## Customising
 
-Everything is in `fixsubs.py`. Changes take effect immediately, since the `fixsubs` command links to it:
+fixsubs lives in `riptools/fixsubs.py`. Changes take effect immediately, since the commands link to the project folder:
 - **`NOTE_START` / `NOTE_END`** list the junk tokens treated as misread music notes at the start or end of a line.
 - **`_BRACKET_NOTE_RE`** sets which characters count as junk inside a bracketed note (`[F5J]`). Add any new misread character there.
 - **`SYSTEM_PROMPT`** (near the top) holds the instructions the AI follows. If it keeps missing a particular OCR error, or keeps changing something it shouldn't, add an example to the "Fix things like" or "Do NOT" lists.
@@ -185,7 +281,7 @@ Everything is in `fixsubs.py`. Changes take effect immediately, since the `fixsu
   - `CONTEXT`: neighbouring subtitles sent for context.
   - `MIN_SIMILARITY`: how strict the "changed too much" check is. Lower allows bigger changes.
   - `RETRIES`: attempts per chunk.
-  - `LOCAL_URL`: default local server.
+  - `LOCAL_URL` (in `riptools/claude.py`): default local server.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fixsubs - fix OCR errors in .srt subtitle files using Claude (via Claude Code / Pro plan).
+"""riptools fixsubs (also installed as plain `fixsubs`) - fix OCR errors in .srt subtitle files using Claude (via Claude Code / Pro plan).
 
 Usage:
   fixsubs movie.srt            -> movie.srt (fixed), plus fixsubs/movie.original.srt (untouched)
@@ -20,17 +20,16 @@ import difflib
 import json
 import re
 import shutil
-import subprocess
 import sys
 import unicodedata
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .claude import (LOCAL_URL, UsageLimitError, ask_claude, ask_local, extract_json,
+                     pick_local_model)
+
 CHUNK_SIZE = 150        # Claude
 LOCAL_CHUNK_SIZE = 40   # small local models / small context windows
-LOCAL_URL = "http://localhost:1234/v1"  # LM Studio default
 CONTEXT = 5
 MIN_SIMILARITY = 0.75
 RETRIES = 2
@@ -61,10 +60,6 @@ Do NOT:
 
 Input: a JSON object with optional "language_hint", "music_note" (the note character this file uses), "context" (read-only neighbouring cues, never edit these) and "cues" (id -> text; line breaks are "\\n").
 Output: ONLY a JSON object mapping id -> corrected full text, containing ONLY the cues you changed. Keep the same number of "\\n" line breaks as the original. If nothing needs fixing, output {}. No commentary, no markdown fences."""
-
-
-class UsageLimitError(Exception):
-    pass
 
 
 @dataclass
@@ -230,72 +225,19 @@ def only_notes_changed(old, new):
     return True
 
 
-# ---------- Claude ----------
+# ---------- model calls (shared code lives in claude.py) ----------
 
 def call_claude(payload, model):
-    cmd = [
-        "claude", "-p",
-        "--model", model,
-        "--output-format", "json",
-        "--tools", "",
-        "--strict-mcp-config",
-        "--no-session-persistence",
-        "--system-prompt", SYSTEM_PROMPT,
-    ]
-    proc = subprocess.run(
-        cmd, input=json.dumps(payload, ensure_ascii=False), capture_output=True,
-        text=True, timeout=CLAUDE_TIMEOUT,
-    )
-    blob = (proc.stdout or "") + (proc.stderr or "")
-    if re.search(r"usage limit|rate limit|limit reached|resets? at", blob, re.I) and proc.returncode != 0:
-        raise UsageLimitError(blob.strip()[-400:])
-    try:
-        envelope = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        raise RuntimeError(f"claude exited {proc.returncode}: {blob.strip()[-400:]}")
-    result = envelope.get("result", "")
-    if envelope.get("is_error"):
-        if re.search(r"usage limit|limit reached|resets? at", str(result), re.I):
-            raise UsageLimitError(str(result))
-        raise RuntimeError(f"claude error: {str(result)[-400:]}")
-    return parse_fixes(result)
-
-
-def parse_fixes(reply):
-    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.S)  # reasoning models
-    m = re.search(r"\{.*\}", reply, re.S)
-    if not m:
-        raise RuntimeError(f"no JSON in reply: {reply[:200]!r}")
-    fixes = json.loads(m.group(0))
-    if not isinstance(fixes, dict):
-        raise RuntimeError("reply JSON is not an object")
-    return fixes
-
-
-def local_models(url):
-    with urllib.request.urlopen(f"{url}/models", timeout=10) as r:
-        return [m["id"] for m in json.load(r)["data"]]
+    reply = ask_claude(SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False), model, CLAUDE_TIMEOUT)
+    return parse_fixes(reply)
 
 
 def call_local(payload, model, url):
-    """OpenAI-compatible chat endpoint (LM Studio, Ollama, llama.cpp server, ...)."""
-    body = {
-        "model": model,
-        "temperature": 0,
-        "chat_template_kwargs": {"enable_thinking": False},  # Qwen-style models; ignored by others
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-        ],
-    }
-    req = urllib.request.Request(f"{url}/chat/completions", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=CLAUDE_TIMEOUT) as r:
-            data = json.load(r)
-    except urllib.error.HTTPError as e:
-        raise RuntimeError(f"local server HTTP {e.code}: {e.read().decode(errors='replace')[:300]}")
-    return parse_fixes(data["choices"][0]["message"]["content"] or "")
+    reply = ask_local(SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False), model, url, CLAUDE_TIMEOUT)
+    return parse_fixes(reply)
+
+
+parse_fixes = extract_json
 
 
 def language_hint(path):
@@ -542,8 +484,8 @@ def write_log(log_path, src, res, cues, notes=0):
 
 # ---------- main ----------
 
-def main():
-    ap = argparse.ArgumentParser(description="Fix OCR errors in SRT subtitles using Claude.")
+def main(argv=None, prog=None):
+    ap = argparse.ArgumentParser(prog=prog, description="Fix OCR errors in SRT subtitles using Claude.")
     ap.add_argument("paths", nargs="+", type=Path, help=".srt files or folders")
     ap.add_argument("--force", action="store_true", help="re-fix files that already have a .original.srt")
     ap.add_argument("--model", help="Claude: sonnet (default), opus, haiku. Local: model id "
@@ -558,18 +500,14 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="write only the log")
     ap.add_argument("--no-music", action="store_true",
                     help="skip the automatic music-note repair (J/f/JS -> ♪); the AI still knows about notes")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if args.local:
         url = args.local_url.rstrip("/")
         try:
-            models = local_models(url)
-        except Exception as e:  # noqa: BLE001
-            sys.exit(f"error: can't reach local server at {url} ({e}).\n"
-                     "Start it in LM Studio (Developer tab) or run: lms server start")
-        if not models:
-            sys.exit(f"error: local server at {url} lists no models; load one in LM Studio")
-        model = args.model or next((m for m in models if "embed" not in m.lower()), models[0])
+            model = pick_local_model(url, args.model)
+        except RuntimeError as e:
+            sys.exit(f"error: {e}")
         print(f"Using local model {model} at {url}")
         args.ask = lambda payload: call_local(payload, model, url)
         args.jobs = args.jobs or 1

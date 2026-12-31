@@ -1,0 +1,625 @@
+"""riptools identify - work out which TV episode each title in a folder of disc rips is,
+then rename them after you confirm.
+
+How: ffmpeg grabs frames from the opening minutes of each title (where most shows put the
+title card and credits) and Claude matches them against the episode list from TVMaze
+(free, no account). Duplicates (same video, other audio) and short extras are detected
+locally with ffprobe/ffmpeg.
+
+Files written next to the rips:
+  riptools/identify.json   cached results, so reruns don't ask Claude again
+  riptools/renames.tsv     every rename, used by --undo
+  extras/                  duplicates and extras are moved here
+"""
+
+import argparse
+import concurrent.futures as cf
+import html
+import json
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+from .claude import (LOCAL_URL, UsageLimitError, ask_claude, ask_local, extract_json, image_block,
+                     pick_local_model)
+
+SIDE_DIR = "riptools"
+EXTRAS_DIR = "extras"
+CACHE_NAME = "identify.json"
+LOG_NAME = "renames.tsv"
+TVMAZE = "https://api.tvmaze.com"
+USER_AGENT = "riptools/0.1"
+WINDOW = 240          # seconds of the opening to sample
+FRAME_EVERY = 4       # one frame every N seconds
+TILE = (6, 5)         # frames per contact sheet (cols x rows)
+TILE_WIDTH = 256
+SUMMARY_LIMIT = 120   # include plot summaries only when there are at most this many candidates
+SUMMARY_CHARS = 220
+RETRIES = 2
+NAMED_RE = re.compile(r" - S\d{2,}E\d{2,} - ")
+
+SYSTEM_PROMPT = """You identify which episode of a TV series a video file from a disc rip is.
+
+You get: the show name, a list of candidate episodes (season, number, title, sometimes a short summary), contact sheets of frames from the first minutes of the video (read left to right, top to bottom; the first sheet comes first in time), and sometimes the first subtitle lines.
+
+How to decide:
+- Most shows put the episode title on screen near the start (a title card) and/or writer and director credits. If you can read an episode title, match it to the list; small differences in punctuation, case or "Part 2" vs "Part II" are fine.
+- Otherwise use what happens on screen (characters, villains, places, events) and any subtitle text, compared with the summaries.
+- A recap ("previously on") at the start shows an EARLIER episode; the title card that follows names this one.
+- If the video is not an episode (a menu, trailer, featurette or blank), set season and episode to null.
+
+Confidence:
+- "high": you read an episode title that clearly matches one candidate.
+- "medium": no readable title, but credits or plot details strongly point to one candidate.
+- "low": a guess.
+
+Reply with ONLY a JSON object, no markdown:
+{"season": <int or null>, "episode": <int or null>, "title_seen": <on-screen episode title exactly as shown, or null>, "confidence": "high"|"medium"|"low", "evidence": "<one short sentence>"}"""
+
+
+# ---------- small helpers ----------
+
+def http_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and attempt < 3:   # TVMaze rate limit: wait and retry
+                time.sleep(2 + attempt * 3)
+                continue
+            if e.code == 404:
+                return None
+            raise
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, check=False, **kw)
+
+
+def label_of(path):
+    """Short label for a title: 't05' from MakeMKV names (..._t05.mkv), else the file stem."""
+    m = re.search(r"_(t\d+)$", path.stem)
+    return m.group(1) if m else path.stem
+
+
+def fmt_time(sec):
+    sec = int(round(sec or 0))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def safe_name(s):
+    """Make text safe for exFAT / Windows / Jellyfin file names."""
+    s = s.replace(":", " -").replace("/", "-").replace("\\", "-")
+    s = s.replace('"', "'")
+    s = re.sub(r'[?*<>|]', "", s)
+    s = re.sub(r"[\x00-\x1f]", "", s)
+    return re.sub(r"\s+", " ", s).strip().rstrip(" ")
+
+
+def strip_html(s):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
+
+
+# ---------- show and episodes (TVMaze) ----------
+
+def guess_show(folder_name):
+    s = re.sub(r"[™®©]", "", folder_name)
+    s = re.sub(r"[_\-.]+", " ", s)
+    for pat in (r"\bdis[ck]\s*\d+\b", r"\bd\d+\b", r"\bseason\s*\d+\b", r"\bs\d{1,2}\b",
+                r"\bvol(ume)?\s*\d+\b", r"\bcomplete\b", r"\bbonus\b", r"\bblu\s*ray\b", r"\bdvd\b"):
+        s = re.sub(pat, " ", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.title() if s.isupper() else s
+
+
+def search_shows(query):
+    results = http_json(f"{TVMAZE}/search/shows?q={urllib.parse.quote(query)}") or []
+    return [r["show"] for r in results]
+
+
+def load_show(show_id):
+    show = http_json(f"{TVMAZE}/shows/{show_id}?embed=episodes")
+    if not show:
+        raise RuntimeError(f"TVMaze has no show with id {show_id}")
+    eps = [{"season": e["season"], "number": e["number"], "name": e["name"],
+            "runtime": e.get("runtime"), "summary": strip_html(e.get("summary"))}
+           for e in show["_embedded"]["episodes"] if e.get("number") is not None]
+    year = (show.get("premiered") or "")[:4]
+    return {"id": show["id"], "name": show["name"], "year": year}, eps
+
+
+def show_label(show):
+    return f"{show['name']} ({show['year']})" if show.get("year") else show["name"]
+
+
+def choose_show(args, folder, cache):
+    if cache.get("show") and not args.show and not args.show_id:
+        return cache["show"]
+    if args.show_id:
+        show, _ = load_show(args.show_id)
+        return show
+    query = args.show or guess_show(folder.name)
+    shows = search_shows(query)
+    if not shows:
+        sys.exit(f"error: TVMaze found no show for '{query}'. Pass --show \"Name\" or --show-id N.")
+    top = shows[:5]
+    print(f"Show search for '{query}':")
+    for i, s in enumerate(top, 1):
+        year = (s.get("premiered") or "????")[:4]
+        print(f"  {i}. {s['name']} ({year})  [tvmaze {s['id']}]")
+    if args.yes or len(top) == 1:
+        pick = 1
+    else:
+        ans = input("Use which show? [1] ").strip()
+        if ans.lower() in ("q", "n"):
+            sys.exit("stopped")
+        pick = int(ans) if ans.isdigit() and 1 <= int(ans) <= len(top) else 1
+    s = top[pick - 1]
+    return {"id": s["id"], "name": s["name"], "year": (s.get("premiered") or "")[:4]}
+
+
+# ---------- probing ----------
+
+def probe(path):
+    p = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams",
+             str(path)], text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {p.stderr.strip()[-200:]}")
+    d = json.loads(p.stdout)
+    streams = d.get("streams", [])
+
+    def kind(t):
+        return [s for s in streams if s.get("codec_type") == t]
+    audio = kind("audio")
+    return {
+        "duration": float(d.get("format", {}).get("duration") or 0),
+        "audio": len(audio),
+        "audio_langs": sorted({(s.get("tags") or {}).get("language", "und") for s in audio}),
+        "subs": len(kind("subtitle")),
+    }
+
+
+def frame_md5(path, t):
+    p = run(["ffmpeg", "-v", "error", "-ss", f"{t:.2f}", "-i", str(path), "-map", "0:v:0",
+             "-frames:v", "1", "-f", "md5", "-"], text=True)
+    return p.stdout.strip()
+
+
+def same_video(a, b, duration):
+    return all(frame_md5(a, duration * f) == frame_md5(b, duration * f) for f in (0.25, 0.5, 0.75))
+
+
+def find_duplicates_and_extras(titles):
+    """Set t['status'] to 'duplicate'/'extra' (with t['note']) where it applies."""
+    durations = [t["probe"]["duration"] for t in titles if t["probe"]["duration"] > 0]
+    median = statistics.median(durations) if durations else 0
+    for t in titles:
+        d = t["probe"]["duration"]
+        if median and d < 0.4 * median:
+            t["status"], t["note"] = "extra", f"short ({fmt_time(d)}), likely an extra"
+        elif median and d > 1.8 * median:
+            t["note"] = f"long ({fmt_time(d)}), may be a 'play all' title"
+
+    def rank(t):
+        p = t["probe"]
+        return (len(p["audio_langs"]), p["audio"], p["subs"], t["size"])
+
+    pending = [t for t in titles if t.get("status") != "extra"]
+    for i, a in enumerate(pending):
+        for b in pending[i + 1:]:
+            if a.get("status") == "duplicate" or b.get("status") == "duplicate":
+                continue
+            da, db = a["probe"]["duration"], b["probe"]["duration"]
+            if abs(da - db) > 1.0:
+                continue
+            key = f"{b['name']}|{b['size']}"
+            known = a.setdefault("same_as", {})
+            if key not in known:
+                known[key] = same_video(a["path"], b["path"], min(da, db))
+            if known[key]:
+                keep, dup = (a, b) if rank(a) >= rank(b) else (b, a)
+                dup["status"] = "duplicate"
+                dup["note"] = f"same video as {keep['label']} (other audio: commentary/alt mix?)"
+
+
+# ---------- frames + model ----------
+
+def contact_sheets(path, workdir, window=WINDOW):
+    cols, rows = TILE
+    sheets = max(1, round(window / FRAME_EVERY / (cols * rows)))
+    out = Path(workdir) / f"{label_of(path)}_%d.jpg"
+    p = run(["ffmpeg", "-v", "error", "-ss", "0", "-t", str(window), "-i", str(path), "-an", "-sn",
+             "-vf", f"fps=1/{FRAME_EVERY},scale={TILE_WIDTH}:-2,tile={cols}x{rows}",
+             "-frames:v", str(sheets), "-q:v", "4", "-y", str(out)], text=True)
+    files = sorted(Path(workdir).glob(f"{label_of(path)}_*.jpg"), key=lambda f: int(f.stem.rsplit("_", 1)[1]))
+    if not files:
+        raise RuntimeError(f"ffmpeg made no frames: {p.stderr.strip()[-200:]}")
+    return files
+
+
+def srt_excerpt(path, lines=40):
+    for cand in (path.with_suffix(".srt"), *sorted(path.parent.glob(path.stem + ".*.srt"))):
+        if cand.exists():
+            text = cand.read_text(encoding="utf-8-sig", errors="replace")
+            dialog = [l for l in text.splitlines()
+                      if l.strip() and not l.strip().isdigit() and "-->" not in l]
+            return "\n".join(dialog[:lines])
+    return None
+
+
+def episode_list_text(eps):
+    with_summary = len(eps) <= SUMMARY_LIMIT
+    out = []
+    for e in eps:
+        line = f"S{e['season']:02d}E{e['number']:02d}  {e['name']}"
+        if e.get("runtime"):
+            line += f"  ({e['runtime']} min)"
+        if with_summary and e.get("summary"):
+            s = e["summary"]
+            line += "  - " + (s[:SUMMARY_CHARS] + "…" if len(s) > SUMMARY_CHARS else s)
+        out.append(line)
+    return "\n".join(out)
+
+
+def identify_title(t, show, eps_text, ask, workdir, window):
+    sheets = contact_sheets(t["path"], workdir, window)
+    text = [f"Show: {show_label(show)}",
+            f"Video length: {fmt_time(t['probe']['duration'])}",
+            f"Frames: one every {FRAME_EVERY} s from 0:00 to {fmt_time(window)}, {len(sheets)} sheet(s).",
+            "", "Candidate episodes:", eps_text]
+    excerpt = srt_excerpt(t["path"])
+    if excerpt:
+        text += ["", "First subtitle lines of this video:", excerpt]
+    content = [image_block(f.read_bytes(), "image/jpeg") for f in sheets]
+    content.append({"type": "text", "text": "\n".join(text)})
+    last = None
+    for _ in range(RETRIES + 1):
+        try:
+            ans = extract_json(ask(SYSTEM_PROMPT, content))
+            break
+        except UsageLimitError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last = e
+    else:
+        raise RuntimeError(str(last))
+    conf = str(ans.get("confidence", "low")).lower()
+    return {
+        "season": ans.get("season") if isinstance(ans.get("season"), int) else None,
+        "episode": ans.get("episode") if isinstance(ans.get("episode"), int) else None,
+        "title_seen": ans.get("title_seen"),
+        "confidence": conf if conf in ("high", "medium", "low") else "low",
+        "evidence": str(ans.get("evidence", ""))[:200],
+    }
+
+
+# ---------- proposal / table ----------
+
+def episode_index(eps):
+    return {(e["season"], e["number"]): e for e in eps}
+
+
+def build_proposals(titles, eps):
+    idx = episode_index(eps)
+    for t in titles:
+        a = t.get("answer")
+        t["pick"] = None
+        if t.get("status") in ("duplicate", "extra"):
+            t["action"] = "extra"
+            continue
+        if not a:
+            t["action"] = "skip"
+            continue
+        key = (a["season"], a["episode"])
+        if a["season"] is None or a["episode"] is None:
+            seen = a.get("title_seen")
+            t["action"] = "skip"
+            t["flag"] = (f"saw \"{seen}\", which is not in this list (wrong show or --season?)" if seen
+                         else f"not an episode? {a.get('evidence', '')}".strip())
+        elif key not in idx:
+            t["action"], t["flag"] = "skip", f"S{key[0]:02d}E{key[1]:02d} is not in TVMaze's list"
+        else:
+            t["action"], t["pick"] = "rename", key
+            t["conf"] = a["confidence"]
+    claims = {}
+    for t in titles:
+        if t["action"] == "rename":
+            claims.setdefault(t["pick"], []).append(t)
+    for key, ts in claims.items():
+        if len(ts) > 1:
+            for t in ts:
+                others = ", ".join(o["label"] for o in ts if o is not t)
+                t["conf"] = "low"
+                t["flag"] = f"same episode as {others}"
+
+
+def target_name(show, ep, ext):
+    return safe_name(f"{show_label(show)} - S{ep['season']:02d}E{ep['number']:02d} - {ep['name']}") + ext
+
+
+def print_table(titles, show, eps):
+    idx = episode_index(eps)
+    width = max(len(t["label"]) for t in titles)
+    print()
+    for t in titles:
+        if t["action"] == "rename":
+            new = target_name(show, idx[t["pick"]], t["path"].suffix)
+            conf = t.get("conf", "low")
+            mark = {"high": " ", "medium": "~", "low": "?"}[conf]
+            why = t.get("flag") or (t.get("answer") or {}).get("evidence", "")
+            print(f" {mark} {t['label']:<{width}}  {new}")
+            print(f"   {'':<{width}}  [{conf}] {why}")
+        elif t["action"] == "extra":
+            print(f" x {t['label']:<{width}}  -> {EXTRAS_DIR}/  ({t.get('note', 'extra')})")
+        else:
+            why = t.get("flag") or t.get("error") or (t.get("answer") or {}).get("evidence", "") or "no answer"
+            print(f" - {t['label']:<{width}}  (leave as is)  {why}")
+    print("\n   ' ' high  '~' medium  '?' low/conflict  'x' to extras  '-' left as is")
+
+
+def parse_override(cmd, titles, eps):
+    m = re.fullmatch(r"(\S+)\s*=\s*(\S+)", cmd)
+    if not m:
+        return "use tNN=S01E05, tNN=x (extra) or tNN=- (leave as is)"
+    lab, val = m.groups()
+    t = next((t for t in titles if t["label"].lower() == lab.lower()), None)
+    if not t:
+        return f"no title called {lab}"
+    if val.lower() == "x":
+        t["action"], t["note"] = "extra", "marked as extra by you"
+    elif val == "-":
+        t["action"], t["flag"] = "skip", "left as is by you"
+    else:
+        em = re.fullmatch(r"[sS]?(\d+)[eExX](\d+)", val)
+        if not em:
+            return f"can't read episode '{val}' (use S01E05 or 1x05)"
+        key = (int(em.group(1)), int(em.group(2)))
+        if key not in episode_index(eps):
+            return f"S{key[0]:02d}E{key[1]:02d} is not in TVMaze's list"
+        t["action"], t["pick"], t["conf"], t["flag"] = "rename", key, "high", "set by you"
+    return None
+
+
+# ---------- renaming ----------
+
+def sidecar(path):
+    return path.with_name("._" + path.name)
+
+
+def do_renames(folder, titles, show, eps):
+    idx = episode_index(eps)
+    side = folder / SIDE_DIR
+    side.mkdir(exist_ok=True)
+    log = side / LOG_NAME
+    plan = []
+    for t in titles:
+        src = t["path"]
+        if t["action"] == "rename":
+            dst = folder / target_name(show, idx[t["pick"]], src.suffix)
+        elif t["action"] == "extra":
+            dst = folder / EXTRAS_DIR / src.name
+        else:
+            continue
+        if dst != src:
+            plan.append((src, dst))
+    dsts = [d for _, d in plan]
+    clash = {d for d in dsts if dsts.count(d) > 1} | {d for _, d in plan if d.exists()}
+    if clash:
+        for d in sorted(clash):
+            print(f"  refusing: {d.name} already exists or is used twice", file=sys.stderr)
+        sys.exit("nothing renamed")
+    stamp = datetime.now().isoformat(timespec="seconds")
+    with log.open("a", encoding="utf-8") as fh:
+        for src, dst in plan:
+            dst.parent.mkdir(exist_ok=True)
+            src.rename(dst)
+            if sidecar(src).exists() and not sidecar(dst).exists():
+                sidecar(src).rename(sidecar(dst))
+            fh.write(f"{stamp}\t{src.relative_to(folder)}\t{dst.relative_to(folder)}\n")
+            fh.flush()
+            print(f"  {src.name}  ->  {dst.relative_to(folder)}")
+    print(f"\n{len(plan)} file(s) renamed. Undo with: riptools identify --undo \"{folder}\"")
+
+
+def undo(folder):
+    log = folder / SIDE_DIR / LOG_NAME
+    if not log.exists():
+        sys.exit(f"nothing to undo (no {SIDE_DIR}/{LOG_NAME})")
+    rows = [l.split("\t") for l in log.read_text(encoding="utf-8").splitlines() if l.strip()]
+    n = 0
+    for _stamp, old, new in reversed(rows):
+        src, dst = folder / new, folder / old
+        if not src.exists():
+            print(f"  skip {new}: not there any more")
+            continue
+        if dst.exists():
+            print(f"  skip {new}: {old} already exists")
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dst)
+        if sidecar(src).exists() and not sidecar(dst).exists():
+            sidecar(src).rename(sidecar(dst))
+        print(f"  {new}  ->  {old}")
+        n += 1
+    log.rename(log.with_name(f"renames.undone-{datetime.now():%Y%m%d-%H%M%S}.tsv"))
+    extras = folder / EXTRAS_DIR
+    if extras.is_dir() and not any(extras.iterdir()):
+        extras.rmdir()
+    print(f"\n{n} rename(s) undone.")
+
+
+# ---------- cache ----------
+
+def load_cache(folder):
+    f = folder / SIDE_DIR / CACHE_NAME
+    if f.exists():
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return {"version": 1, "titles": {}}
+
+
+def save_cache(folder, cache):
+    side = folder / SIDE_DIR
+    side.mkdir(exist_ok=True)
+    tmp = side / (CACHE_NAME + ".tmp")
+    tmp.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(side / CACHE_NAME)
+
+
+# ---------- main ----------
+
+def main(argv=None, prog=None):
+    ap = argparse.ArgumentParser(prog=prog, description="Name the episodes in a folder of disc rips "
+                                 "(frames + Claude + TVMaze), confirm, then rename in place.")
+    ap.add_argument("folder", type=Path, help="folder of .mkv titles from one disc")
+    ap.add_argument("--show", help="show name to search TVMaze for (default: guessed from the folder name)")
+    ap.add_argument("--show-id", type=int, help="TVMaze show id, skips the search")
+    ap.add_argument("--season", type=int, help="only consider this season's episodes")
+    ap.add_argument("--yes", action="store_true",
+                    help="no questions: take the top show match and rename only if every title is high confidence")
+    ap.add_argument("--dry-run", action="store_true", help="show the proposed names, rename nothing")
+    ap.add_argument("--redo", action="store_true", help="ignore cached answers and ask again")
+    ap.add_argument("--all", action="store_true", help="include files already named '... - SxxEyy - ...'")
+    ap.add_argument("--window", type=int, default=WINDOW,
+                    help=f"seconds of the opening to look at (default {WINDOW})")
+    ap.add_argument("--model", help="Claude: sonnet (default), opus, haiku. Local: model id")
+    ap.add_argument("--local", action="store_true", help="use a local vision model (LM Studio) instead of Claude")
+    ap.add_argument("--local-url", default=LOCAL_URL, help=f"server URL for --local (default {LOCAL_URL})")
+    ap.add_argument("--jobs", type=int, default=3, help="titles processed in parallel (default 3)")
+    ap.add_argument("--undo", action="store_true", help="reverse the renames logged in riptools/renames.tsv")
+    args = ap.parse_args(argv)
+
+    folder = args.folder.expanduser().resolve()
+    if not folder.is_dir():
+        sys.exit(f"error: {folder} is not a folder")
+    if args.undo:
+        undo(folder)
+        return
+
+    if args.local:
+        url = args.local_url.rstrip("/")
+        try:
+            model = pick_local_model(url, args.model)
+        except RuntimeError as e:
+            sys.exit(f"error: {e}")
+        print(f"Using local model {model} at {url}")
+        ask = lambda system, content: ask_local(system, content, model, url)  # noqa: E731
+    else:
+        model = args.model or "sonnet"
+        ask = lambda system, content: ask_claude(system, content, model)  # noqa: E731
+
+    files = sorted(f for f in folder.glob("*.mkv")
+                   if not f.name.startswith("._") and (args.all or not NAMED_RE.search(f.name)))
+    if not files:
+        sys.exit("no .mkv titles to identify (already-named files are skipped; see --all)")
+
+    cache = load_cache(folder)
+    show = choose_show(args, folder, cache)
+    if cache.get("show", {}).get("id") != show["id"]:
+        cache["titles"] = {}   # different show: old answers are meaningless
+    cache["show"] = show
+    _, eps = load_show(show["id"])
+    if args.season is not None:
+        eps = [e for e in eps if e["season"] == args.season]
+        if not eps:
+            sys.exit(f"error: {show['name']} has no season {args.season} on TVMaze")
+    print(f"\n{show_label(show)}  [tvmaze {show['id']}]  {len(eps)} candidate episode(s), {len(files)} title(s)")
+    if len(eps) > SUMMARY_LIMIT:
+        print(f"  (over {SUMMARY_LIMIT} episodes: summaries left out; --season N gives better matches)")
+
+    titles = []
+    for f in files:
+        key = f"{f.name}|{f.stat().st_size}"
+        entry = cache["titles"].get(key, {})
+        t = {"path": f, "name": f.name, "size": f.stat().st_size, "label": label_of(f), "key": key}
+        t["probe"] = entry.get("probe") or probe(f)
+        t["same_as"] = entry.get("same_as", {})
+        if entry.get("answer") and not args.redo:
+            t["answer"] = entry["answer"]
+        titles.append(t)
+
+    print("Checking for duplicates and extras...")
+    find_duplicates_and_extras(titles)
+
+    lock = threading.Lock()
+
+    def remember(t):
+        with lock:
+            cache["titles"][t["key"]] = {k: t[k] for k in ("probe", "same_as", "answer") if k in t}
+            save_cache(folder, cache)
+
+    for t in titles:
+        remember(t)
+    todo = [t for t in titles if not t.get("answer") and t.get("status") not in ("duplicate", "extra")]
+    if todo:
+        print(f"Identifying {len(todo)} title(s) with {'local model' if args.local else 'Claude ' + model}...")
+        eps_text = episode_list_text(eps)
+        with tempfile.TemporaryDirectory(prefix="riptools-") as work, \
+                cf.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = {pool.submit(identify_title, t, show, eps_text, ask, work, args.window): t for t in todo}
+            try:
+                for n, fut in enumerate(cf.as_completed(futs), 1):
+                    t = futs[fut]
+                    try:
+                        t["answer"] = fut.result()
+                        a = t["answer"]
+                        got = f"S{a['season']:02d}E{a['episode']:02d}" if a["episode"] else "not an episode"
+                        print(f"  [{n}/{len(todo)}] {t['label']}: {got} [{a['confidence']}]"
+                              + (f" \"{a['title_seen']}\"" if a.get("title_seen") else ""))
+                        remember(t)
+                    except UsageLimitError as e:
+                        for f in futs:
+                            f.cancel()
+                        sys.exit(f"\nClaude Pro usage limit hit; finished titles are cached, rerun later.\n{e}")
+                    except Exception as e:  # noqa: BLE001
+                        t["error"] = f"failed: {e}"
+                        print(f"  [{n}/{len(todo)}] {t['label']}: FAILED ({e})")
+            except KeyboardInterrupt:
+                pool.shutdown(cancel_futures=True)
+                sys.exit("\ninterrupted (finished titles are cached)")
+
+    build_proposals(titles, eps)
+    print_table(titles, show, eps)
+
+    if args.dry_run:
+        print("\nDry run: nothing renamed.")
+        return
+    if args.yes:
+        unsure = [t["label"] for t in titles if t["action"] == "rename" and t.get("conf") != "high"]
+        if unsure:
+            sys.exit(f"\n--yes: not renaming, these need a look: {', '.join(unsure)}")
+    else:
+        while True:
+            try:
+                cmd = input("\nEnter = rename as shown, tNN=S01E05 / tNN=x / tNN=- to change, q = quit: ").strip()
+            except EOFError:
+                cmd = "q"
+            if cmd.lower() in ("q", "quit"):
+                print("Nothing renamed (answers are cached).")
+                return
+            if not cmd:
+                break
+            err = None
+            for part in cmd.split(","):
+                err = parse_override(part.strip(), titles, eps) or err
+            if err:
+                print(f"  {err}")
+            print_table(titles, show, eps)
+    do_renames(folder, titles, show, eps)
+
+
+if __name__ == "__main__":
+    main()
