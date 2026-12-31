@@ -1,4 +1,4 @@
-"""Shared model calls: Claude via the Claude Code CLI (Pro plan, no API key) or a local
+"""Shared model calls: Claude via the Claude Code CLI (your Claude plan, no API key) or a local
 OpenAI-compatible server such as LM Studio.
 
 Content is either a plain string or a list of blocks:

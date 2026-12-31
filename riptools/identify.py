@@ -583,7 +583,7 @@ def main(argv=None, prog=None):
                     except UsageLimitError as e:
                         for f in futs:
                             f.cancel()
-                        sys.exit(f"\nClaude Pro usage limit hit; finished titles are cached, rerun later.\n{e}")
+                        sys.exit(f"\nClaude usage limit hit; finished titles are cached, rerun later.\n{e}")
                     except Exception as e:  # noqa: BLE001
                         t["error"] = f"failed: {e}"
                         print(f"  [{n}/{len(todo)}] {t['label']}: FAILED ({e})")

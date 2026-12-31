@@ -7,23 +7,43 @@ Command-line tools for archiving disc rips (MakeMKV → Jellyfin):
 | `riptools identify` | Works out which TV episode each title on a disc is, shows the proposed names, and renames the files after you confirm. |
 | `riptools fixsubs` | Fixes OCR mistakes in `.srt` subtitles made by Subtitle Edit. Also available as plain `fixsubs`. |
 
-Both use **Claude through Claude Code**, so they run on your **Claude Pro subscription**. No API key or other account is needed. As a backup, both can use a **local model through LM Studio** (`--local`; `identify` needs a vision model).
+Both use **Claude through the [Claude Code](https://claude.com/claude-code) CLI**, so they run on your Claude subscription (any plan that includes Claude Code). No API key or other account is needed. As a backup, both can use a **local model through [LM Studio](https://lmstudio.ai)** or any OpenAI-compatible server (`--local`; `identify` needs a vision model).
 
 ---
 
-## Where things are
+## Requirements
 
-| What | Location |
+| What | Needed for |
 |---|---|
-| The project | `~/Documents/CodeProjects/riptools/` (GitHub: `mhowe21/riptools`) |
-| The code | `riptools/` inside it: `cli.py` (subcommands), `identify.py`, `fixsubs.py`, `claude.py` (shared Claude / LM Studio calls) |
-| The `riptools` command | `~/.local/bin/riptools`, a symlink to `bin/riptools` |
-| The `fixsubs` command | `~/.local/bin/fixsubs`, a symlink to `bin/fixsubs` (same as `riptools fixsubs`) |
-| Claude Code (required) | `/opt/homebrew/bin/claude`, which must be logged in to your Pro account |
-| ffmpeg / ffprobe (required for `identify`) | `/opt/homebrew/bin/` |
-| LM Studio CLI (optional) | `~/.lmstudio/bin/lms` |
+| Python 3.9 or newer | everything (standard library only, nothing to `pip install`) |
+| [Claude Code](https://claude.com/claude-code) (`claude`), installed and logged in | everything, unless you use `--local` |
+| [ffmpeg](https://ffmpeg.org) (`ffmpeg` and `ffprobe`) | `identify` |
+| LM Studio or another OpenAI-compatible server | only `--local` |
 
-`~/.local/bin` is on your PATH, so both commands work from any folder. Everything is plain Python 3 with only the standard library, so there's nothing to install.
+The tools find `claude`, `ffmpeg` and `ffprobe` on your `PATH`.
+
+## Install
+
+Clone the repo wherever you keep code, then put the two launchers in `bin/` on your `PATH`. Symlinks are easiest, because the launchers find the code next to them even through a link:
+
+```bash
+git clone https://github.com/<you>/riptools.git
+cd riptools
+ln -s "$PWD/bin/riptools" ~/.local/bin/riptools   # any folder on your PATH works
+ln -s "$PWD/bin/fixsubs"  ~/.local/bin/fixsubs    # optional: the short fixsubs command
+```
+
+Updating is just `git pull`; the links keep pointing at the new code. Without links, run it from the repo folder with `python3 -m riptools <command> ...`.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `bin/riptools`, `bin/fixsubs` | launchers |
+| `riptools/cli.py` | subcommand dispatch |
+| `riptools/identify.py` | `riptools identify` |
+| `riptools/fixsubs.py` | `riptools fixsubs` |
+| `riptools/claude.py` | shared Claude Code / local-model calls (text and images) |
 
 ---
 
@@ -38,7 +58,7 @@ Batman - The Animated Series (1992) - S01E02 - On Leather Wings.mkv
 ## Quick start
 
 ```bash
-riptools identify "/Volumes/SSK SSD/RAW MKV/BATMAN™- The Complete Animated Series Disc 1"
+riptools identify "/path/to/rips/BATMAN™- The Complete Animated Series Disc 1"
 ```
 
 1. It guesses the show from the folder name ("BATMAN™- The Complete Animated Series Disc 1" → "Batman The Animated Series"), searches TVMaze, and asks you to pick from the top matches. Use `--show "Name"` if the folder name is unhelpful.
@@ -122,9 +142,9 @@ Fixes OCR mistakes in `.srt` subtitle files. Use it after Subtitle Edit has OCR'
 
 **One file:**
 ```bash
-fixsubs "/Volumes/SSK SSD/RAW MKV/Final Destination/Final Destination.srt"
+fixsubs "/path/to/rips/Movie/Movie.srt"
 ```
-Tip: type `fixsubs ` (with a trailing space), then drag the `.srt` from Finder into the Terminal window. That pastes the full path with the correct quoting.
+Tip (macOS): type `fixsubs ` (with a trailing space), then drag the `.srt` from Finder into the Terminal window. That pastes the full path with the correct quoting.
 
 **Several specific files** (for example every language for one movie):
 ```bash
@@ -133,12 +153,12 @@ fixsubs "Movie.srt" "Movie Spanish.srt" "Movie French.srt"
 
 **Every `.srt` in a folder:**
 ```bash
-fixsubs "/Volumes/SSK SSD/RAW MKV/Final Destination"
+fixsubs "/path/to/rips/Movie"
 ```
 
 **Several folders at once:**
 ```bash
-fixsubs "/Volumes/SSK SSD/RAW MKV/"*/
+fixsubs "/path/to/rips/"*/
 ```
 
 Files are processed one after another. A movie usually takes under a minute per language with Claude.
@@ -182,12 +202,12 @@ The log (`fixsubs/Movie.fixes.txt`) looks like this:
 
 | Option | What it does |
 |---|---|
-| *(none)* | Fix using Claude Sonnet through your Pro plan. This is the normal way to run it. |
+| *(none)* | Fix using Claude Sonnet through Claude Code. This is the normal way to run it. |
 | `--force` | Re-fix a file that was already done. It starts again from `fixsubs/Movie.original.srt`, not from the already-fixed file. |
 | `--dry-run` | Only writes `fixsubs/Movie.fixes.txt` so you can preview the changes. No files are renamed or changed. |
 | `--no-music` | Skips the automatic music-note repair (see "Music notes" below). The AI still knows about notes. Use it only if the repair ever gets something wrong. |
-| `--model opus` | Uses Claude Opus: more careful, but it uses more of your Pro limit. |
-| `--model haiku` | Uses Claude Haiku: faster and lighter on your Pro limit, but less accurate. |
+| `--model opus` | Uses Claude Opus: more careful, but it uses more of your usage limit. |
+| `--model haiku` | Uses Claude Haiku: faster and lighter on your usage limit, but less accurate. |
 | `--local` | Uses a local model in LM Studio instead of Claude (see below). |
 | `--local-url URL` | Server address for `--local` (default `http://localhost:1234/v1`). Works with any OpenAI-compatible server, such as Ollama (`http://localhost:11434/v1`). |
 | `--model <id>` *(with `--local`)* | Picks which loaded local model to use. `lms ps` shows the IDs. By default it uses the first chat model the server lists. |
@@ -200,7 +220,7 @@ Examples:
 fixsubs --dry-run "Movie.srt"              # preview only
 fixsubs --force "Movie.srt"                # redo it
 fixsubs --model opus "Movie Spanish.srt"   # extra care for a messy track
-fixsubs --local "/path/to/folder"          # offline / save Pro usage
+fixsubs --local "/path/to/folder"          # offline / save Claude usage
 ```
 
 ---
@@ -243,12 +263,12 @@ Subtitle Edit's OCR often misreads the ♪ in song lyrics as letters, for exampl
   - At the end of a line: `f`, `J`, `Jf`, `Lf`, `Sf`, `S` and similar.
   - A note glued onto the first word (`JA little bit softer now`).
   - A lone note in brackets, the SDH "music playing" marker (`[F5J]`, `[J]`, `[Jf]` → `[♪]`, the brackets are kept). This is always fixed, since a bracket holding only junk like that is never a real sound tag. On *Underworld: Blood Wars* it fixed 45 `[F5J]` cues and touched nothing else in the library.
-- **When a line counts as lyrics:** it needs a suspect at **both** the start and the end of the subtitle, or a real ♪ already. A subtitle with only one suspect, such as `could never touch me f`, is only fixed when a confirmed lyric is within 2 subtitles of it. That way a stray `J` or `f` in normal dialogue is never touched. On the two Final Destination tracks the rules changed nothing (0 false positives).
+- **When a line counts as lyrics:** it needs a suspect at **both** the start and the end of the subtitle, or a real ♪ already. A subtitle with only one suspect, such as `could never touch me f`, is only fixed when a confirmed lyric is within 2 subtitles of it. That way a stray `J` or `f` in normal dialogue is never touched. On the test tracks the rules changed nothing (0 false positives).
 - **Which note it uses:** whatever the file already uses most (♪ or ♫). It defaults to ♪.
 - **What the AI cleans up afterwards:** the odd cases the rules leave, such as `come ond` → `come on ♪`, a note read as `!`, `/ fell` → `I fell` and `1 got` → `I got`.
 - **The suspect lists** are `NOTE_START` and `NOTE_END` near the top of the script. If you see a new misread shape, add it there.
 
-Tested on *Final Destination: Bloodlines*: 235 notes were restored across 90 lyric subtitles, with every song line fixed.
+Tested on a feature film with several songs: 235 notes were restored across 90 lyric subtitles, with every song line fixed.
 
 ### Re-running and skipping
 - A file that already has a `.original.srt` (in its `fixsubs` folder, or beside it from an older version) counts as done and is **skipped**. Re-running a folder is safe, and after an interruption it picks up where it left off.
@@ -256,7 +276,7 @@ Tested on *Final Destination: Bloodlines*: 235 notes were restored across 90 lyr
 - You can also pass `fixsubs/Movie.original.srt` directly. It's treated as `Movie.srt`.
 
 ### Usage limits
-Every run uses some of your **Claude Pro usage**. Pro limits reset every 5 hours. If you hit the limit, the script stops with `Claude Pro usage limit hit; retry later`. Files it already finished are kept, so just run the same command again later.
+Every run counts toward your **Claude plan's usage limits**, which reset every few hours. If you hit the limit, the script stops with `Claude usage limit hit; retry later`. Files it already finished are kept, so just run the same command again later.
 
 ---
 
@@ -291,7 +311,7 @@ fixsubs lives in `riptools/fixsubs.py`. Changes take effect immediately, since t
 |---|---|
 | `'claude' (Claude Code CLI) not found` | Claude Code isn't installed or isn't on PATH. Check with `which claude`. |
 | A chunk says `FAILED` | Usually a temporary hiccup. Run it again with `--force`. That section was left unchanged. |
-| `Claude Pro usage limit hit` | Wait for your limit to reset (up to 5 hours), then rerun. Finished files are kept. |
+| `Claude usage limit hit` | Wait for your limit to reset, then rerun. Finished files are kept. |
 | `can't reach local server` | Start LM Studio's server (`lms server start`) and load a model. |
 | Local model is very slow | It's probably a "thinking" model. Turn thinking off (see above) or use a different model. |
 | A file says `already fixed, skipping` | It has a `.original.srt`. Use `--force` to redo it. |

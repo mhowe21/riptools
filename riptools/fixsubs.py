@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""riptools fixsubs (also installed as plain `fixsubs`) - fix OCR errors in .srt subtitle files using Claude (via Claude Code / Pro plan).
+"""riptools fixsubs (also installed as plain `fixsubs`) - fix OCR errors in .srt subtitle files using Claude (via the Claude Code CLI).
 
 Usage:
   fixsubs movie.srt            -> movie.srt (fixed), plus fixsubs/movie.original.srt (untouched)
@@ -541,7 +541,7 @@ def main(argv=None, prog=None):
         try:
             res = fix_file(f, args)
         except UsageLimitError as e:
-            sys.exit(f"\nClaude Pro usage limit hit; retry later. Files finished so far are kept.\n{e}")
+            sys.exit(f"\nClaude usage limit hit; retry later. Files finished so far are kept.\n{e}")
         except KeyboardInterrupt:
             sys.exit("\ninterrupted")
         if res:
