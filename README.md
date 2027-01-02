@@ -7,7 +7,7 @@ Command-line tools for archiving disc rips (MakeMKV → Jellyfin):
 | `riptools identify` | Works out which TV episode each title on a disc is, shows the proposed names, and renames the files after you confirm. |
 | `riptools fixsubs` | Fixes OCR mistakes in `.srt` subtitles made by Subtitle Edit. Also available as plain `fixsubs`. |
 
-Both use **Claude through the [Claude Code](https://claude.com/claude-code) CLI**, so they run on your Claude subscription (any plan that includes Claude Code). No API key or other account is needed. As a backup, both can use a **local model through [LM Studio](https://lmstudio.ai)** or any OpenAI-compatible server (`--local`; `identify` needs a vision model).
+Both use **Claude through the [Claude Code](https://claude.com/claude-code) CLI**, so they run on your Claude subscription (any plan that includes Claude Code). No API key or other account is needed (an optional free TMDb key makes `identify` match Jellyfin's episode numbers). As a backup, both can use a **local model through [LM Studio](https://lmstudio.ai)** or any OpenAI-compatible server (`--local`; `identify` needs a vision model).
 
 ---
 
@@ -35,6 +35,16 @@ ln -s "$PWD/bin/fixsubs"  ~/.local/bin/fixsubs    # optional: the short fixsubs 
 
 Updating is just `git pull`; the links keep pointing at the new code. Without links, run it from the repo folder with `python3 -m riptools <command> ...`.
 
+### Match Jellyfin's episode numbers (optional, recommended)
+
+`identify` gets episode names and numbers from TVMaze out of the box, with no account needed. Jellyfin uses **TMDb** instead, and the two sometimes number a show differently. Batman: The Animated Series is one example (production vs. broadcast order). To get the same numbers Jellyfin uses, give `identify` a free TMDb key:
+
+1. Create a free account at [themoviedb.org](https://www.themoviedb.org), then go to **Settings → API** and request a key (choose "Developer", personal use).
+2. Run `riptools identify --set-tmdb-key` and paste either the **API Key** or the **API Read Access Token**. It checks the key and saves it to `~/.config/riptools/config.json` (readable only by you).
+   Or set it in your shell instead: `export TMDB_API_KEY=...` in `~/.zshrc`.
+
+From then on `identify` uses TMDb automatically. `--source tvmaze` switches back for one run.
+
 ## Layout
 
 | Path | What it is |
@@ -61,7 +71,7 @@ Batman - The Animated Series (1992) - S01E02 - On Leather Wings.mkv
 riptools identify "/path/to/rips/BATMAN™- The Complete Animated Series Disc 1"
 ```
 
-1. It guesses the show from the folder name ("BATMAN™- The Complete Animated Series Disc 1" → "Batman The Animated Series"), searches TVMaze, and asks you to pick from the top matches. Use `--show "Name"` if the folder name is unhelpful.
+1. It guesses the show from the folder name ("BATMAN™- The Complete Animated Series Disc 1" → "Batman The Animated Series"), searches TMDb (or TVMaze if no TMDb key is set), and asks you to pick from the top matches. Use `--show "Name"` if the folder name is unhelpful.
 2. It finds duplicates and extras, then asks Claude about each remaining title (3 at a time). A 14-title disc takes about a minute.
 3. It shows a table and waits:
 
@@ -72,23 +82,54 @@ riptools identify "/path/to/rips/BATMAN™- The Complete Animated Series Disc 1"
  ~ t05  ...                       '~' = medium confidence, '?' = low or a conflict
 ```
 
-At the prompt:
+Then it asks:
 
-| Type | Effect |
+```
+Press Enter to rename as shown  ·  m = choose title by title  ·  q = quit
+>
+```
+
+- **Just press Enter** to rename everything as shown. Most of the time this is all you need.
+- **m** opens manual mode (below), where you can change any title.
+- **q** quits without renaming anything. The answers stay cached, so the next run shows the table again straight away.
+
+### Manual mode
+
+A full-screen list with one row per title. Each row starts on what `identify` suggested:
+
+```
+ Batman - The Animated Series (1992)                     ↑↓ move · Enter next
+ > [A] t02  Batman - The Animated Series (1992) - S01E02 - On Leather Wings.mkv   high
+            The title card reads 'On Leather Wings'
+   [A] t05  Batman - The Animated Series (1992) - S01E06 - ...mkv               medium
+            same episode as t07
+   [X] t01  -> extras/
+            same video as t02 (other audio: commentary/alt mix?)
+   [I] t09  leave as is (..._t09.mkv)
+            not an episode?
+   ──  Done: review and rename  ──
+ A accept  I ignore (keep name)  X move to extras  R rename…  ·  q/Esc cancel
+```
+
+| Key | What it does |
 |---|---|
-| Enter | Rename everything as shown |
-| `t05=S01E06` or `t05=1x06` | Use that episode for t05 |
-| `t05=x` | Move t05 to `extras/` |
-| `t05=-` | Leave t05 as it is |
-| `q` | Quit without renaming (the answers stay cached) |
+| ↑ / ↓ | Move between titles |
+| Enter | Go to the next title (leaves this one as it is). On **Done**, finish. |
+| A | Accept the suggestion |
+| I | Ignore: keep the file's current name |
+| X | Move the file to `extras/` |
+| R | Rename: type an episode (`S01E06` or `1x06`) or a whole file name, then Enter. Esc cancels. |
+| q / Esc | Leave manual mode and throw away the changes made in it |
 
-Several changes can go on one line, separated by commas.
+After **Done** you see the table again with your changes and the same prompt. Nothing is renamed until you press Enter there.
+
+If you'd rather type, the prompt also takes `t05=S01E06`, `t05=x` (extras) and `t05=-` (leave as is), with several separated by commas.
 
 ## How it decides
 
-- **Episode list:** from [TVMaze](https://www.tvmaze.com) (free, no account). The `SxxEyy` numbers follow TVMaze's order. If Jellyfin numbers a show differently, change the show's episode order in Jellyfin or use an override.
-- **Frames:** ffmpeg takes one frame every 4 seconds from the first 4 minutes and tiles them into 2 contact sheets. Claude reads the title card if there is one; otherwise it goes by credits, characters and plot against TVMaze's summaries. If a `.srt` with the same name sits next to the video, its first lines are sent too, which helps shows without title cards.
-- **Confidence:** *high* = it read a title on screen, and that title was found in TVMaze's list. The episode number then comes from that lookup, not from Claude, because Claude can read a title correctly and still pick the wrong number in a long list. *Medium* = credits or plot point to one episode; *low* = a guess. Two titles that claim the same episode are both marked low.
+- **Episode list:** from [TMDb](https://www.themoviedb.org) when a key is set (see *Match Jellyfin's episode numbers*), so the `SxxEyy` numbers match what Jellyfin expects. Without a key it uses [TVMaze](https://www.tvmaze.com) (free, no account), whose order sometimes differs from Jellyfin's. The first line of output says which one is in use. Switching source for a folder asks Claude again, because the old answers' numbers belong to the other list.
+- **Frames:** ffmpeg takes one frame every 4 seconds from the first 4 minutes and tiles them into 2 contact sheets. Claude reads the title card if there is one; otherwise it goes by credits, characters and plot against the episode summaries. If a `.srt` with the same name sits next to the video, its first lines are sent too, which helps shows without title cards.
+- **Confidence:** *high* = it read a title on screen, and that title was found in the episode list. The episode number then comes from that lookup, not from Claude, because Claude can read a title correctly and still pick the wrong number in a long list. *Medium* = credits or plot point to one episode; *low* = a guess. Two titles that claim the same episode are both marked low.
 - **Duplicates:** titles with the same length and identical video frames (MakeMKV often rips an episode twice, the second time with commentary or another audio mix). The copy with more audio languages is kept as the episode; the other goes to `extras/`.
 - **Extras:** titles shorter than 40% of the typical length go to `extras/`. Unusually long titles are marked as a possible "play all".
 - **Wrong show:** if the frames don't match anything in the list, the title is left as is with a note such as `saw "On Leather Wings", which is not in this list (wrong show or --season?)`.
@@ -103,6 +144,8 @@ Next to the videos:
 | `riptools/identify.json` | Cached answers. Rerunning shows the table again without asking Claude. |
 | `riptools/renames.tsv` | Every rename, used by `--undo` |
 
+The only file outside the disc folder is `~/.config/riptools/config.json`, which holds the TMDb key if you saved one.
+
 Files are renamed in place, never overwritten (it refuses if a name is taken), and the macOS `._` file of each video moves with it. Files already named `... - SxxEyy - ...` are skipped on later runs.
 
 ## Options
@@ -110,7 +153,9 @@ Files are renamed in place, never overwritten (it refuses if a name is taken), a
 | Option | What it does |
 |---|---|
 | `--show "Name"` | Show to search for, instead of guessing from the folder name |
-| `--show-id N` | TVMaze show id (the number in its TVMaze URL), skips the search |
+| `--show-id N` | Show id in the source in use (the number in its TMDb or TVMaze URL), skips the search |
+| `--source S` | `auto` (default: TMDb if a key is set, else TVMaze), `tmdb` or `tvmaze` |
+| `--set-tmdb-key` | Save a TMDb key (see *Match Jellyfin's episode numbers*) and exit |
 | `--season N` | Only consider that season. Recommended for long-running shows: over 120 episodes, summaries are left out of the prompt. |
 | `--dry-run` | Show the table, rename nothing |
 | `--yes` | No questions: take the top show match, and rename only if every title is high confidence |

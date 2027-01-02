@@ -2,21 +2,27 @@
 then rename them after you confirm.
 
 How: ffmpeg grabs frames from the opening minutes of each title (where most shows put the
-title card and credits) and Claude matches them against the episode list from TVMaze
-(free, no account). Duplicates (same video, other audio) and short extras are detected
-locally with ffprobe/ffmpeg.
+title card and credits) and Claude matches them against the show's episode list: from TMDb
+(the source Jellyfin uses) when a TMDb API key is set, otherwise from TVMaze (free, no
+account). Duplicates (same video, other audio) and short extras are detected locally with
+ffprobe/ffmpeg.
 
 Files written next to the rips:
   riptools/identify.json   cached results, so reruns don't ask Claude again
   riptools/renames.tsv     every rename, used by --undo
   extras/                  duplicates and extras are moved here
+
+The TMDb key is read from $TMDB_API_KEY or ~/.config/riptools/config.json (see --set-tmdb-key).
 """
 
 import argparse
 import concurrent.futures as cf
 import difflib
+import getpass
 import html
 import json
+import locale
+import os
 import re
 import statistics
 import subprocess
@@ -38,6 +44,9 @@ EXTRAS_DIR = "extras"
 CACHE_NAME = "identify.json"
 LOG_NAME = "renames.tsv"
 TVMAZE = "https://api.tvmaze.com"
+TMDB = "https://api.themoviedb.org/3"
+TMDB_BATCH = 20       # seasons per request (TMDb's append_to_response limit)
+SOURCE_NAMES = {"tmdb": "TMDb", "tvmaze": "TVMaze"}
 USER_AGENT = "riptools/0.1"
 WINDOW = 240          # seconds of the opening to sample
 FRAME_EVERY = 4       # one frame every N seconds
@@ -88,18 +97,24 @@ def restore_terminal(saved):
         pass
 
 
-def http_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+class AuthError(RuntimeError):
+    pass
+
+
+def http_json(url, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt < 3:   # TVMaze rate limit: wait and retry
+            if e.code == 429 and attempt < 3:   # rate limit: wait and retry
                 time.sleep(2 + attempt * 3)
                 continue
             if e.code == 404:
                 return None
+            if e.code == 401:
+                raise AuthError("TMDb rejected the API key; run: riptools identify --set-tmdb-key") from None
             raise
 
 
@@ -131,7 +146,58 @@ def strip_html(s):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", s or ""))).strip()
 
 
-# ---------- show and episodes (TVMaze) ----------
+# ---------- TMDb key ----------
+
+def config_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+    return Path(base) / "riptools" / "config.json"
+
+
+def load_config():
+    try:
+        return json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def tmdb_key():
+    return (os.environ.get("TMDB_API_KEY") or load_config().get("tmdb_api_key") or "").strip() or None
+
+
+def tmdb_get(path, key, **params):
+    """GET from TMDb. A v4 Read Access Token (starts with eyJ) goes in a header, a v3 key in the URL."""
+    headers = {"Accept": "application/json"}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
+    else:
+        params["api_key"] = key
+    return http_json(f"{TMDB}{path}?{urllib.parse.urlencode(params)}", headers)
+
+
+def set_tmdb_key():
+    print("Paste your TMDb API key or Read Access Token (themoviedb.org > Settings > API).")
+    print("It won't be shown as you type.")
+    key = getpass.getpass("TMDb key: ").strip()
+    if not key:
+        sys.exit("nothing entered, nothing saved")
+    try:
+        tmdb_get("/configuration", key)
+    except AuthError:
+        sys.exit("TMDb rejected that key; nothing saved")
+    except (urllib.error.URLError, OSError) as e:
+        sys.exit(f"couldn't reach TMDb to check the key ({e}); nothing saved")
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cfg = load_config()
+    cfg["tmdb_api_key"] = key
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    print(f"Saved to {path}. identify now uses TMDb (Jellyfin's source) for episode lists.")
+
+
+# ---------- show and episodes (TVMaze / TMDb) ----------
 
 def guess_show(folder_name):
     s = re.sub(r"[™®©]", "", folder_name)
@@ -143,12 +209,13 @@ def guess_show(folder_name):
     return s.title() if s.isupper() else s
 
 
-def search_shows(query):
+def tvmaze_search(query):
     results = http_json(f"{TVMAZE}/search/shows?q={urllib.parse.quote(query)}") or []
-    return [r["show"] for r in results]
+    return [{"id": r["show"]["id"], "name": r["show"]["name"], "year": (r["show"].get("premiered") or "")[:4]}
+            for r in results]
 
 
-def load_show(show_id):
+def tvmaze_load(show_id, specials=False):
     show = http_json(f"{TVMAZE}/shows/{show_id}?embed=episodes")
     if not show:
         raise RuntimeError(f"TVMaze has no show with id {show_id}")
@@ -156,28 +223,75 @@ def load_show(show_id):
             "runtime": e.get("runtime"), "summary": strip_html(e.get("summary"))}
            for e in show["_embedded"]["episodes"] if e.get("number") is not None]
     year = (show.get("premiered") or "")[:4]
-    return {"id": show["id"], "name": show["name"], "year": year}, eps
+    return {"id": show["id"], "name": show["name"], "year": year, "source": "tvmaze"}, eps
+
+
+def tmdb_search(query):
+    data = tmdb_get("/search/tv", tmdb_key(), query=query) or {}
+    return [{"id": r["id"], "name": r["name"], "year": (r.get("first_air_date") or "")[:4]}
+            for r in data.get("results", [])]
+
+
+def tmdb_load(show_id, specials=False):
+    key = tmdb_key()
+    show = tmdb_get(f"/tv/{show_id}", key)
+    if not show:
+        raise RuntimeError(f"TMDb has no show with id {show_id}")
+    seasons = sorted(s["season_number"] for s in show.get("seasons", [])
+                     if s.get("season_number") is not None and (specials or s["season_number"] > 0))
+    eps = []
+    for i in range(0, len(seasons), TMDB_BATCH):
+        batch = seasons[i:i + TMDB_BATCH]
+        data = tmdb_get(f"/tv/{show_id}", key,
+                        append_to_response=",".join(f"season/{n}" for n in batch)) or {}
+        for n in batch:
+            for e in (data.get(f"season/{n}") or {}).get("episodes", []):
+                if e.get("episode_number") is None:
+                    continue
+                eps.append({"season": e.get("season_number", n), "number": e["episode_number"],
+                            "name": e.get("name") or f"Episode {e['episode_number']}",
+                            "runtime": e.get("runtime"), "summary": (e.get("overview") or "").strip()})
+    year = (show.get("first_air_date") or "")[:4]
+    return {"id": show["id"], "name": show["name"], "year": year, "source": "tmdb"}, eps
+
+
+SOURCES = {"tvmaze": (tvmaze_search, tvmaze_load), "tmdb": (tmdb_search, tmdb_load)}
+
+
+def pick_source(choice):
+    if choice == "tmdb" and not tmdb_key():
+        sys.exit("error: --source tmdb needs a TMDb API key. Get a free one at themoviedb.org "
+                 "(Settings > API), then run: riptools identify --set-tmdb-key")
+    if choice == "auto":
+        return "tmdb" if tmdb_key() else "tvmaze"
+    return choice
+
+
+def load_show(show, specials=False):
+    return SOURCES[show.get("source", "tvmaze")][1](show["id"], specials)
 
 
 def show_label(show):
     return f"{show['name']} ({show['year']})" if show.get("year") else show["name"]
 
 
-def choose_show(args, folder, cache):
-    if cache.get("show") and not args.show and not args.show_id:
-        return cache["show"]
+def choose_show(args, folder, cache, source):
+    cached = cache.get("show")
+    if cached and cached.get("source", "tvmaze") == source and not args.show and not args.show_id:
+        return cached
+    search, load = SOURCES[source]
     if args.show_id:
-        show, _ = load_show(args.show_id)
+        show, _ = load(args.show_id)
         return show
     query = args.show or guess_show(folder.name)
-    shows = search_shows(query)
+    shows = search(query)
     if not shows:
-        sys.exit(f"error: TVMaze found no show for '{query}'. Pass --show \"Name\" or --show-id N.")
+        sys.exit(f"error: {SOURCE_NAMES[source]} found no show for '{query}'. "
+                 f"Pass --show \"Name\" or --show-id N.")
     top = shows[:5]
     print(f"Show search for '{query}':")
     for i, s in enumerate(top, 1):
-        year = (s.get("premiered") or "????")[:4]
-        print(f"  {i}. {s['name']} ({year})  [tvmaze {s['id']}]")
+        print(f"  {i}. {s['name']} ({s['year'] or '????'})  [{source} {s['id']}]")
     if args.yes or len(top) == 1:
         pick = 1
     else:
@@ -185,8 +299,7 @@ def choose_show(args, folder, cache):
         if ans.lower() in ("q", "n"):
             sys.exit("stopped")
         pick = int(ans) if ans.isdigit() and 1 <= int(ans) <= len(top) else 1
-    s = top[pick - 1]
-    return {"id": s["id"], "name": s["name"], "year": (s.get("premiered") or "")[:4]}
+    return {**top[pick - 1], "source": source}
 
 
 # ---------- probing ----------
@@ -394,7 +507,7 @@ def build_proposals(titles, eps):
             t["flag"] = (f"saw \"{seen}\", which is not in this list (wrong show or --season?)" if seen
                          else f"not an episode? {a.get('evidence', '')}".strip())
         elif key not in idx:
-            t["action"], t["flag"] = "skip", f"S{key[0]:02d}E{key[1]:02d} is not in TVMaze's list"
+            t["action"], t["flag"] = "skip", f"S{key[0]:02d}E{key[1]:02d} is not in the episode list"
         else:
             t["action"], t["pick"] = "rename", key
             conf = a["confidence"]
@@ -432,10 +545,13 @@ def print_table(titles, show, eps):
             print(f"   {'':<{width}}  [{conf}] {why}")
         elif t["action"] == "extra":
             print(f" x {t['label']:<{width}}  -> {EXTRAS_DIR}/  ({t.get('note', 'extra')})")
+        elif t["action"] == "custom":
+            print(f" * {t['label']:<{width}}  {t['custom_name']}")
+            print(f"   {'':<{width}}  [set by you]")
         else:
             why = t.get("flag") or t.get("error") or (t.get("answer") or {}).get("evidence", "") or "no answer"
             print(f" - {t['label']:<{width}}  (leave as is)  {why}")
-    print("\n   ' ' high  '~' medium  '?' low/conflict  'x' to extras  '-' left as is")
+    print("\n   ' ' high  '~' medium  '?' low/conflict  'x' to extras  '-' left as is  '*' set by you")
 
 
 def parse_override(cmd, titles, eps):
@@ -451,14 +567,223 @@ def parse_override(cmd, titles, eps):
     elif val == "-":
         t["action"], t["flag"] = "skip", "left as is by you"
     else:
-        em = re.fullmatch(r"[sS]?(\d+)[eExX](\d+)", val)
-        if not em:
-            return f"can't read episode '{val}' (use S01E05 or 1x05)"
-        key = (int(em.group(1)), int(em.group(2)))
-        if key not in episode_index(eps):
-            return f"S{key[0]:02d}E{key[1]:02d} is not in TVMaze's list"
-        t["action"], t["pick"], t["conf"], t["flag"] = "rename", key, "high", "set by you"
+        key, err = parse_episode(val, eps)
+        if err:
+            return err
+        set_episode(t, key)
     return None
+
+
+EPISODE_RE = re.compile(r"[sS]?(\d+)[eExX](\d+)")
+
+
+def parse_episode(val, eps):
+    """'S01E05' / '1x05' -> ((1, 5), None), or (None, error message)."""
+    em = EPISODE_RE.fullmatch(val.strip())
+    if not em:
+        return None, f"can't read episode '{val}' (use S01E05 or 1x05)"
+    key = (int(em.group(1)), int(em.group(2)))
+    if key not in episode_index(eps):
+        return None, f"S{key[0]:02d}E{key[1]:02d} is not in the episode list"
+    return key, None
+
+
+def set_episode(t, key):
+    t["action"], t["pick"], t["conf"], t["flag"] = "rename", key, "high", "set by you"
+
+
+# ---------- manual mode (arrow-key list) ----------
+
+ROW_KEYS = ("action", "pick", "conf", "flag", "note", "custom_name")
+
+
+def snapshot(t):
+    return {k: t[k] for k in ROW_KEYS if k in t}
+
+
+def restore_row(t, snap):
+    for k in ROW_KEYS:
+        t.pop(k, None)
+    t.update(snap)
+
+
+def manual_mode(titles, show, eps):
+    """Full-screen list to set each title's action. Changes are kept only when you choose Done.
+    Returns a message when there is no usable terminal, else None."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return "manual mode needs a terminal; type changes like t05=S01E06, t05=x or t05=- instead"
+    try:
+        import curses
+    except ImportError:
+        return "manual mode isn't available here (no curses); type changes like t05=S01E06 instead"
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    before = [snapshot(t) for t in titles]
+    try:
+        done = curses.wrapper(_manual_screen, curses, titles, show, eps)
+    except curses.error as e:
+        done = False
+        msg = f"manual mode failed ({e}); type changes like t05=S01E06 instead"
+    else:
+        msg = None if done else "manual mode cancelled, nothing changed"
+    if not done:
+        for t, snap in zip(titles, before):
+            restore_row(t, snap)
+    return msg
+
+
+def _row_text(t, show, idx):
+    """(marker, main text, confidence or '', second line) for one title."""
+    if t["action"] == "rename":
+        why = t.get("flag") or (t.get("answer") or {}).get("evidence", "")
+        return "A", target_name(show, idx[t["pick"]], t["path"].suffix), t.get("conf", "low"), why
+    if t["action"] == "extra":
+        return "X", f"-> {EXTRAS_DIR}/", "", t.get("note", "extra")
+    if t["action"] == "custom":
+        return "R", t["custom_name"], "", "set by you"
+    why = t.get("flag") or t.get("error") or (t.get("answer") or {}).get("evidence", "") or "no answer"
+    return "I", f"leave as is ({t['name']})", "", why
+
+
+def _manual_screen(scr, curses, titles, show, eps):
+    idx = episode_index(eps)
+    curses.curs_set(0)
+    scr.keypad(True)
+    color = {}
+    if curses.has_colors():
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+            bg = -1
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        for n, (name, fg) in enumerate((("high", curses.COLOR_GREEN), ("medium", curses.COLOR_YELLOW),
+                                        ("low", curses.COLOR_RED), ("key", curses.COLOR_CYAN)), 1):
+            curses.init_pair(n, fg, bg)
+            color[name] = curses.color_pair(n)
+    width = max(len(t["label"]) for t in titles)
+    n_items = len(titles) + 1          # the last item is "Done"
+    cur, top, status = 0, 0, ""
+
+    def put(y, x, text, attr=0):
+        h, w = scr.getmaxyx()
+        if 0 <= y < h and x < w - 1:
+            try:
+                scr.addnstr(y, x, text, w - 1 - x, attr)
+            except curses.error:
+                pass
+
+    def ask_line(prompt):
+        """Small line editor on the bottom row. Returns the text, or None on Esc."""
+        buf = ""
+        curses.curs_set(1)
+        try:
+            while True:
+                h, w = scr.getmaxyx()
+                scr.move(h - 1, 0)
+                scr.clrtoeol()
+                line = prompt + buf
+                put(h - 1, 0, line[-(w - 2):] if len(line) > w - 2 else line, color.get("key", 0))
+                scr.move(h - 1, min(len(line), w - 2))
+                k = scr.get_wch()
+                if k in ("\n", "\r") or k == curses.KEY_ENTER:
+                    return buf.strip()
+                if k == "\x1b":
+                    return None
+                if k in ("\x7f", "\b") or k == curses.KEY_BACKSPACE:
+                    buf = buf[:-1]
+                elif k == "\x15":                     # Ctrl-U clears the line
+                    buf = ""
+                elif isinstance(k, str) and k.isprintable():
+                    buf += k
+        finally:
+            curses.curs_set(0)
+
+    while True:
+        scr.erase()
+        h, w = scr.getmaxyx()
+        put(0, 1, show_label(show), curses.A_BOLD)
+        hint = "↑↓ move · Enter next"
+        put(0, max(1, w - len(hint) - 2), hint, curses.A_DIM)
+        body = max(1, h - 3)           # rows between the header and the two footer lines
+        heights = [2] * len(titles) + [1]
+        # Scroll so the cursor's item is fully on screen.
+        top = min(top, cur)
+        while sum(heights[top:cur + 1]) > body:
+            top += 1
+        y = 1
+        for i in range(top, n_items):
+            if y + heights[i] > body + 1:
+                break
+            sel = i == cur
+            pointer = ">" if sel else " "
+            if i == len(titles):
+                put(y, 1, f"{pointer}  ──  Done: review and rename  ──",
+                    curses.A_REVERSE if sel else curses.A_BOLD)
+                y += 1
+                continue
+            t = titles[i]
+            mark, main, conf, why = _row_text(t, show, idx)
+            line = f"{pointer} [{mark}] {t['label']:<{width}}  {main}"
+            if conf:
+                room = w - 3 - len(conf)
+                line = (line if len(line) <= room - 2 else line[:room - 3] + "…").ljust(room)
+            put(y, 1, line, curses.A_REVERSE if sel else 0)
+            if conf:
+                put(y, 1 + len(line) + 1, conf, color.get(conf, 0) | (curses.A_BOLD if sel else 0))
+            put(y + 1, 6 + width + 2, why, curses.A_DIM)
+            y += 2
+        put(h - 2, 1, status, color.get("low", curses.A_BOLD))
+        keys = "A accept  I ignore (keep name)  X move to extras  R rename…  ·  q/Esc cancel"
+        put(h - 1, 1, keys, color.get("key", 0))
+        scr.refresh()
+
+        k = scr.get_wch()
+        status = ""
+        if k in (curses.KEY_UP, "k"):
+            cur = max(0, cur - 1)
+        elif k in (curses.KEY_DOWN, "j", "\t"):
+            cur = min(n_items - 1, cur + 1)
+        elif k in (curses.KEY_HOME,):
+            cur = 0
+        elif k in (curses.KEY_END,):
+            cur = n_items - 1
+        elif k in ("\n", "\r", curses.KEY_ENTER):
+            if cur == len(titles):
+                return True
+            cur += 1
+        elif k in ("q", "Q", "\x1b"):
+            return False
+        elif k == curses.KEY_RESIZE:
+            pass
+        elif cur < len(titles) and isinstance(k, str):
+            t = titles[cur]
+            c = k.lower()
+            if c == "a":
+                sug = t.get("suggested") or {}
+                if sug.get("action") in ("rename", "extra"):
+                    restore_row(t, sug)
+                else:
+                    status = f"{t['label']}: no suggestion to accept, press R to name it"
+            elif c == "i":
+                restore_row(t, {"action": "skip", "flag": "left as is by you"})
+            elif c == "x":
+                restore_row(t, {"action": "extra", "note": "marked as extra by you"})
+            elif c == "r":
+                val = ask_line(f" {t['label']}: episode (S01E06 / 1x06) or a full file name: ")
+                if val:
+                    if EPISODE_RE.fullmatch(val):
+                        key, err = parse_episode(val, eps)
+                        if err:
+                            status = err
+                        else:
+                            restore_row(t, {})
+                            set_episode(t, key)
+                    else:
+                        name = safe_name(val)
+                        if not name.lower().endswith(t["path"].suffix.lower()):
+                            name += t["path"].suffix
+                        restore_row(t, {"action": "custom", "custom_name": name})
 
 
 # ---------- renaming ----------
@@ -479,6 +804,8 @@ def do_renames(folder, titles, show, eps):
             dst = folder / target_name(show, idx[t["pick"]], src.suffix)
         elif t["action"] == "extra":
             dst = folder / EXTRAS_DIR / src.name
+        elif t["action"] == "custom":
+            dst = folder / t["custom_name"]
         else:
             continue
         if dst != src:
@@ -553,10 +880,14 @@ def save_cache(folder, cache):
 
 def main(argv=None, prog=None):
     ap = argparse.ArgumentParser(prog=prog, description="Name the episodes in a folder of disc rips "
-                                 "(frames + Claude + TVMaze), confirm, then rename in place.")
-    ap.add_argument("folder", type=Path, help="folder of .mkv titles from one disc")
-    ap.add_argument("--show", help="show name to search TVMaze for (default: guessed from the folder name)")
-    ap.add_argument("--show-id", type=int, help="TVMaze show id, skips the search")
+                                 "(frames + Claude + TMDb/TVMaze), confirm, then rename in place.")
+    ap.add_argument("folder", type=Path, nargs="?", help="folder of .mkv titles from one disc")
+    ap.add_argument("--show", help="show name to search for (default: guessed from the folder name)")
+    ap.add_argument("--show-id", type=int, help="show id in the episode source (TMDb or TVMaze), skips the search")
+    ap.add_argument("--source", choices=("auto", "tmdb", "tvmaze"), default="auto",
+                    help="episode list source (default auto: TMDb if a key is set, else TVMaze)")
+    ap.add_argument("--set-tmdb-key", action="store_true",
+                    help="save a TMDb API key so episode numbers match Jellyfin, then exit")
     ap.add_argument("--season", type=int, help="only consider this season's episodes")
     ap.add_argument("--yes", action="store_true",
                     help="no questions: take the top show match and rename only if every title is high confidence")
@@ -572,6 +903,11 @@ def main(argv=None, prog=None):
     ap.add_argument("--undo", action="store_true", help="reverse the renames logged in riptools/renames.tsv")
     args = ap.parse_args(argv)
 
+    if args.set_tmdb_key:
+        set_tmdb_key()
+        return
+    if args.folder is None:
+        ap.error("the folder argument is required")
     term = save_terminal()
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
@@ -597,17 +933,26 @@ def main(argv=None, prog=None):
     if not files:
         sys.exit("no .mkv titles to identify (already-named files are skipped; see --all)")
 
+    source = pick_source(args.source)
+    print(f"Episode list: {SOURCE_NAMES[source]}"
+          + (" (same source as Jellyfin)" if source == "tmdb"
+             else " (no TMDb key set; see the README to match Jellyfin's numbering)" if args.source == "auto"
+             else ""))
     cache = load_cache(folder)
-    show = choose_show(args, folder, cache)
-    if cache.get("show", {}).get("id") != show["id"]:
-        cache["titles"] = {}   # different show: old answers are meaningless
-    cache["show"] = show
-    _, eps = load_show(show["id"])
+    try:
+        show = choose_show(args, folder, cache, source)
+        old = cache.get("show") or {}
+        if (old.get("source", "tvmaze"), old.get("id")) != (source, show["id"]):
+            cache["titles"] = {}   # different show or source: old answers are meaningless
+        cache["show"] = show
+        _, eps = load_show(show, specials=args.season == 0)
+    except AuthError as e:
+        sys.exit(f"error: {e}")
     if args.season is not None:
         eps = [e for e in eps if e["season"] == args.season]
         if not eps:
-            sys.exit(f"error: {show['name']} has no season {args.season} on TVMaze")
-    print(f"\n{show_label(show)}  [tvmaze {show['id']}]  {len(eps)} candidate episode(s), {len(files)} title(s)")
+            sys.exit(f"error: {show['name']} has no season {args.season} on {SOURCE_NAMES[source]}")
+    print(f"\n{show_label(show)}  [{source} {show['id']}]  {len(eps)} candidate episode(s), {len(files)} title(s)")
     if len(eps) > SUMMARY_LIMIT:
         print(f"  (over {SUMMARY_LIMIT} episodes: summaries left out; --season N gives better matches)")
 
@@ -664,6 +1009,8 @@ def main(argv=None, prog=None):
 
     restore_terminal(term)
     build_proposals(titles, eps)
+    for t in titles:
+        t["suggested"] = snapshot(t)   # what manual mode's "A accept" goes back to
     print_table(titles, show, eps)
 
     if args.dry_run:
@@ -675,8 +1022,9 @@ def main(argv=None, prog=None):
             sys.exit(f"\n--yes: not renaming, these need a look: {', '.join(unsure)}")
     else:
         while True:
+            print("\nPress Enter to rename as shown  ·  m = choose title by title  ·  q = quit")
             try:
-                cmd = input("\nEnter = rename as shown, tNN=S01E05 / tNN=x / tNN=- to change, q = quit: ").strip()
+                cmd = input("> ").strip()
             except EOFError:
                 cmd = "q"
             if cmd.lower() in ("q", "quit"):
@@ -684,6 +1032,13 @@ def main(argv=None, prog=None):
                 return
             if not cmd:
                 break
+            if cmd.lower() == "m":
+                restore_terminal(term)
+                msg = manual_mode(titles, show, eps)
+                if msg:
+                    print(f"  {msg}")
+                print_table(titles, show, eps)
+                continue
             err = None
             for part in cmd.split(","):
                 err = parse_override(part.strip(), titles, eps) or err
